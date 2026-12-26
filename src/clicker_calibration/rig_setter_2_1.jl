@@ -36,7 +36,7 @@ function _rs21_files(recording::AbstractString)
         return String[abspath(recording)], String[]
     end
     isdir(recording) || error("The recording $recording does not exist. What to do: give the folder that holds the video and the recorder files.")
-    vids, auds = Base.invokelatest(split_vid_au, recording; readdir_func=readdir_all)
+    vids, auds = Base.invokelatest(split_vid_au, recording; readdir_func=readdir)  # top level only, as _rs21_recorder_files_2
     isempty(vids) && error("No video files were found in $recording. What to do: give the folder that holds the camera's videos.")
     return String.(vids), String.(auds)
 end
@@ -50,10 +50,20 @@ files with a sound-file extension that ffprobe cannot read.
 function _rs21_recorder_files_2(folder, videos)
     vids = Set(abspath.(videos)); files = String[]; unreadable = String[]
     sound_ext = Set(lowercase.(String.(autypes)))
-    for p in Base.invokelatest(readdir_all, folder; join=true) |> skiphiddenfiles
+    paths = readdir(folder; join=true) |> skiphiddenfiles  # top level only: subfolders are separate mini-recordings
+    first_halves = Set(abspath.(p) for p in paths if occursin(r"_1\.mat$"i, basename(p)))
+    for p in paths
         isfile(p) && !(abspath(p) in vids) || continue
         ext = lowercase(splitext(p)[2])
-        ext == ".mat" && (push!(files, p); continue)
+        if ext == ".mat"
+            # a `_2.mat` half is loaded with its `_1.mat` half (readAudio / pg_audio_info), so listing both
+            # would analyse the second half twice; a lone `_2.mat` (no `_1`) stays a file of its own
+            if occursin(r"_2\.mat$"i, basename(p)) &&
+                    joinpath(dirname(p), replace(basename(p), r"_2\.mat$"i => "_1.mat")) |> abspath in first_halves
+                continue
+            end
+            push!(files, p); continue
+        end
         ok = try
             _clicker_call(:pg_audio_info, p); true
         catch
@@ -197,7 +207,22 @@ function _rs21_hard_mismatches(rig, profile, idents, audio)
     return unique(out)
 end
 
-_rs21_audio_infos(audio) = [merge(Dict{String,Any}(_clicker_call(:pg_audio_info, p)), Dict{String,Any}("path"=>p)) for p in audio]
+"""pg_audio_info of each recorder file, skipping (with a warning) any file that cannot be probed — e.g. a
+corrupt file, or a non-media file that reached the list — instead of aborting the whole profile selection.
+Files that probe fine keep their order. Empty when none can be probed: the caller falls back to the rig."""
+function _rs21_audio_infos(audio)
+    infos = Dict{String,Any}[]
+    for p in audio
+        info = try
+            _clicker_call(:pg_audio_info, p)
+        catch err
+            @warn "Skipping $(basename(p)): its sample rate / channel count could not be probed ($(sprint(showerror, err)[1:min(end, 200)]))" exception=err
+            continue
+        end
+        push!(infos, merge(Dict{String,Any}(info), Dict{String,Any}("path"=>p)))
+    end
+    return infos
+end
 
 """
 The profile `force=true` takes when select_profile_v2_1 refuses: same rig, same camera, same setting (validity

@@ -46,6 +46,26 @@ end
 
 """One channel (1-based) of a sound file (or a video's sound) at its own sample rate, Float64, from `start` for `duration`."""
 function _pg_decode_channel_2(path, channel, fs; ffmpeg=pg_ffmpeg(), start=nothing, duration=nothing)
+    if lowercase(splitext(path)[2]) == ".mat"
+        # NI recorder .mat (HDF5): ffmpeg/ffprobe cannot read it; take the channel's rows directly.
+        # A `_1.mat` continues in its `_2.mat` half, so a window past this half's end reads on into it.
+        srcs = _pg_mat_second_half(path) === nothing ? [path] : [path, _pg_mat_second_half(path)]
+        lo = start === nothing ? 1 : max(1, round(Int, start * fs) + 1)
+        hi = duration === nothing ? typemax(Int) : lo + round(Int, duration * fs) - 1
+        out = Float64[]
+        for src in srcs
+            n = _pg_mat_dims(src)[1]
+            a, b = max(lo, 1), min(hi, n)
+            if a <= b
+                h5open(src, "r") do f
+                    append!(out, Float64.(f["data"][a:b, channel]))
+                end
+            end
+            lo -= n; hi -= n
+            hi < 1 && break
+        end
+        return out
+    end
     args = String[ffmpeg, "-v", "error", "-nostdin"]
     start === nothing || append!(args, ["-ss", string(max(0, start))])
     append!(args, ["-i", path])

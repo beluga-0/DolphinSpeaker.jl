@@ -150,11 +150,43 @@ function _pg_wav_subformat(path)
     end
 end
 
+"""Size (samples, channels) of the `data` dataset of an HDF5 `.mat` (MATLAB v7.3) recorder file, read from the
+header only — the file is never decoded here (ffprobe cannot read .mat at all)."""
+function _pg_mat_dims(path)
+    try
+        return h5open(path, "r") do f
+            haskey(f, "data") || throw(PGRefusal("mat_no_data","The file $(basename(path)) has no `data` dataset, so it is not an NI recorder .mat file."))
+            size(f["data"])
+        end
+    catch err
+        err isa PGRefusal && rethrow()
+        throw(PGRefusal("mat_unreadable","The file $(basename(path)) could not be opened as an HDF5 .mat file: $(sprint(showerror, err)) Check that it is a complete recorder file."))
+    end
+end
+
+"""The `_2.mat` half of a `_1.mat` recording (same stem), or `nothing`. `readAudio` loads the `_2` half with the
+`_1` half, so the pair is one recording: its sample count is the two halves' counts added."""
+function _pg_mat_second_half(path)
+    m = match(r"^(.*)_1\.mat$"i, basename(path))
+    m === nothing && return nothing
+    sib = joinpath(dirname(path), m.captures[1] * "_2.mat")
+    return isfile(sib) ? sib : nothing
+end
+
 """Audio file description. Integer RIFF/BWF WAV (16/24/32-bit) → `reader="wav_pcm"` with the
-prep_wav_info keys (exact sample count); anything else → `reader="ffmpeg"` with an estimated
-count that the decode replaces by the exact one."""
+prep_wav_info keys (exact sample count); NI recorder `.mat` (HDF5, no stored sample rate) → `reader="mat_hdf5"`
+with the dataset's exact size and the recorder's 500 kHz rate (the same default `readAudio` uses);
+anything else → `reader="ffmpeg"` with an estimated count that the decode replaces by the exact one."""
 function pg_audio_info(path; ffprobe=pg_ffprobe())
     path = abspath(path)
+    if lowercase(splitext(path)[2]) == ".mat"
+        d1 = _pg_mat_dims(path)
+        sib = _pg_mat_second_half(path)
+        samples = sib === nothing ? d1[1] : d1[1] + _pg_mat_dims(sib)[1]
+        return Dict{String,Any}("path"=>path,"reader"=>"mat_hdf5","fs"=>500_000,"channels"=>Int(d1[2]),
+            "codec"=>"mat_hdf5","samples"=>samples,"samples_exact"=>true,"duration_s"=>samples/500_000,
+            "bits"=>nothing,"bext_time_reference"=>nothing,"stream_index"=>nothing)
+    end
     info = try
         prep_wav_info(path)
     catch
@@ -187,6 +219,28 @@ pure channel mapping (no gain change)."""
 function pg_decode_audio(info, channels; ffmpeg=pg_ffmpeg(), chunk_frames=1<<18)
     C = length(channels); fs = info["fs"]
     all(ch->1 <= ch <= info["channels"], channels) || throw(PGRefusal("channel","The rig uses recorder channel $(maximum(channels)), but $(basename(info["path"])) has only $(info["channels"]) channel(s). Check the channel numbers in the rig settings."))
+    if get(info, "reader", nothing) == "mat_hdf5"
+        # NI recorder .mat (HDF5 `data`, samples x channels, Float64): read the selected channels in row blocks,
+        # never the whole (multi-GB) file at once. A `_1.mat` holds only its half: the `_2` half is read after it.
+        sib = _pg_mat_second_half(info["path"])
+        out = Matrix{Float32}(undef, info["samples"], C)
+        row = 0
+        srcs = sib === nothing ? [info["path"]] : [info["path"], sib]
+        for src in srcs
+            n = _pg_mat_dims(src)[1]
+            h5open(src, "r") do f
+                d = f["data"]
+                for lo in 1:chunk_frames:n
+                    hi = min(n, lo + chunk_frames - 1)
+                    for (j, ch) in enumerate(channels)
+                        @view(out[row+lo:row+hi, j]) .= Float32.(d[lo:hi, ch])
+                    end
+                end
+            end
+            row += n
+        end
+        return out
+    end
     pan = "pan=$(C)c|" * join(["c$(k-1)=c$(ch-1)" for (k,ch) in enumerate(channels)], "|")
     cmd = Cmd([ffmpeg,"-v","error","-nostdin","-i",info["path"],"-map","0:a:0","-af",pan,"-f","f32le","-acodec","pcm_f32le","pipe:1"])
     out = Matrix{Float32}(undef, max(info["samples"],0) + fs, C)

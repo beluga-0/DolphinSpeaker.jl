@@ -200,7 +200,28 @@ function _mt2_levels(d, pk, window)
 end
 
 """
-    process_detections_multitdoa_2(aufname, vidfname; res_dir, methods, closure_max=1.0, flag_shape="triangle")
+The name of the unreadable recorder file an error names ("Recorder file NAME has N channel(s)..." or "These sound
+files cannot be read: NAMES"), else `nothing`. 2026-12-23: the runner uses it to move that one file aside and retry
+instead of the whole folder failing because of it.
+"""
+function _mt2_bad_recorder_file(err; ignore=())
+    text = try sprint(showerror, err); catch; return nothing end
+    found = String[]
+    for m in eachmatch(r"Recorder file (\S+?) has \d+ channel", text)
+        push!(found, m.captures[1])
+    end
+    if occursin("cannot be read", text)
+        m = match(r"cannot be read:\s*([^\n]+)", text)
+        m === nothing || append!(found, strip.(split(m.captures[1], ",")))
+    end
+    filter!(x -> !(basename(x) in ignore), found)
+    isempty(found) && return nothing
+    return only(found)
+end
+
+"""
+    process_detections_multitdoa_2(aufname, vidfname; res_dir=nothing, methods=MULTITDOA_VARIANTS,
+        closure_max=1.0, flag_shape="triangle", kwargs...)
 
 `process_detections` (Impulse1-4 and tonal; calibrated when a rig calibration is active) plus Impulse5/6 whose
 directions go through `tdoa2dir`, i.e. through the active calibration (an impossible delay has NO pixel, with the
@@ -928,10 +949,25 @@ function _mt2_out_time_2(segs, starts, file, t)
     return NaN
 end
 
-"""The sample rate (Hz) of the first sound stream of `path`."""
+"""The sample rate (Hz) of the first sound stream of `path` (NI recorder `.mat` files have no media stream:
+their rate is the recorder's 500 kHz, as `pg_audio_info` reports)."""
 function _mt2_audio_rate_2(path)
+    if lowercase(splitext(path)[2]) == ".mat"
+        return Int(_clicker_call(:pg_audio_info, path)["fs"])
+    end
     a = first(filter(s -> get(s, "codec_type", "") == "audio", get_media_info(path)["streams"]))
     return parse(Int, string(a["sample_rate"]))
+end
+
+"""Duration (s) of a recorder file: `.mat` files are not ffprobe-readable (get_duration returns `missing`),
+so their duration comes from `pg_audio_info` (the `_1` half's count plus its `_2` half's)."""
+function _mt2_file_duration_2(path)
+    if lowercase(splitext(path)[2]) == ".mat"
+        return Float64(_clicker_call(:pg_audio_info, path)["duration_s"])
+    end
+    d = get_duration(path)
+    d === missing && error("Could not read the duration of $(basename(path)). Check that it is a complete recorder file.")
+    return Float64(d)
 end
 
 """
@@ -1088,7 +1124,9 @@ combined audacity labels, `calibration_used.json`, `sync_affine.json`, `frame_ma
 `render=true` also joins the videos, draws `render_method` on them and adds the recorder sound placed like the CSVs'
 frames (sync pieces, drift, picture lag): `<joined>_overlaid.mkv_DYnormalized-audio.mp4`, details in
 calibration_used.json `render`. `uncalibrated=true` allows a run without a
-rig calibration. `rgb_bands` / `rgb_bands_tonal`: dot colour bands for this run only (default: the globals that
+rig calibration. A recorder file that cannot be read (truncated, corrupt) is skipped, not fatal: the file's name and
+error go to calibration_used.json `file_errors` and the other files are analysed (the run still fails only when no
+recorder file could be read). `rgb_bands` / `rgb_bands_tonal`: dot colour bands for this run only (default: the globals that
 config.jl, the device setters and set_rig_calibration! set; recorded in calibration_used.json `colour_bands`).
 
 Optional click-train steps (2026-12-11, off by default; src/clicktrain_runner.jl, a failure there keeps the rest):
@@ -1121,12 +1159,29 @@ function run_contiguous_folders_multitdoa_2(folder::AbstractString; res_dir, met
     # 2026-12-08: a rig set without a recording (set_rig_calibration!(:A)) gets this folder's calibration now
     pending = isdefined(@__MODULE__, :_rs21_pending_2) ? _rs21_pending_2() : nothing
     if pending !== nothing && !uncalibrated && active_clicker_calibration() === nothing
-        return _rs21_with_folder_profile_2(pending, folder) do
-            run_contiguous_folders_multitdoa_2(folder; res_dir, methods, render, render_method, closure_max, flag_shape,
-                detection_types, max_parallel_files, adaptive_memory, memory_margin_gb, memory_safety, uncalibrated,
-                sync_refit, sync_spec, allow_constant_fallback, overlay_radius, chunk_s, chunk_overlap_s, video_lag_s,
-                rgb_bands, rgb_bands_tonal, click_features, click_trains, clicktrain_preset, clicktrain_params,
-                click_features_kw, clicktrain_python)
+        kw = (; res_dir, methods, render, render_method, closure_max, flag_shape, detection_types, max_parallel_files,
+            adaptive_memory, memory_margin_gb, memory_safety, uncalibrated, sync_refit, sync_spec,
+            allow_constant_fallback, overlay_radius, chunk_s, chunk_overlap_s, video_lag_s, rgb_bands, rgb_bands_tonal,
+            click_features, click_trains, clicktrain_preset, clicktrain_params, click_features_kw, clicktrain_python)
+        try
+            return _rs21_with_folder_profile_2(pending, folder) do
+                run_contiguous_folders_multitdoa_2(folder; kw...)
+            end
+        catch err
+            # 2026-12-23: the folder's recorder files were checked and one unreadable (truncated, corrupt) file made
+            # the check refuse the whole folder. That one file is moved aside (.skipped), the run repeats without it
+            # and the file goes back afterwards; any other error is raised as before.
+            skip = _mt2_bad_recorder_file(err)
+            skip === nothing && rethrow()
+            isabspath(skip) || (skip = joinpath(folder, skip))
+            isfile(skip) || rethrow()
+            @warn "The folder check refused the unreadable recorder file $(basename(skip)); moving it aside and retrying $(basename(folder)) without it (it goes back when the run ends)"
+            mv(skip, skip * ".skipped"; force=true)
+            try
+                return run_contiguous_folders_multitdoa_2(folder; kw...)
+            finally
+                isfile(skip * ".skipped") && mv(skip * ".skipped", skip; force=true)
+            end
         end
     end
     cal = active_clicker_calibration()
@@ -1171,13 +1226,24 @@ function _run_multitdoa_2(folder, res_dir, methods, render, render_method, closu
         "started_utc" => string(_clicker_call(:_v2_now_utc))))
     write_used() = _clicker_call(:write_json, used_path, record)
     try
-        vidlist, _ = Base.invokelatest(split_vid_au, folder; readdir_func=readdir_all)
+        # top level only: subfolders hold separate mini-recordings (e.g. Old_device/UW_taptest), not chapters
+        vidlist, _ = Base.invokelatest(split_vid_au, folder; readdir_func=readdir)
         isempty(vidlist) && error("No video files were found in $folder. Check that the folder holds the camera's videos.")
         # T29/I21: the recorder files by content (ffprobe), any accepted format; non-WAV files are decoded below
         audlist, unreadable = _rs21_recorder_files_2(folder, vidlist)
-        isempty(unreadable) || error("These sound files cannot be read: $(join(basename.(unreadable), ", ")). What to do: check that " *
-            "they are complete recorder files (copy them again from the recorder), or move them out of the folder.")
-        isempty(audlist) && error("No recorder files were found in $folder. Check that the folder holds the recorder's sound files.")
+        errors = Dict{String,String}()   # one bad recorder file skips that file (file_errors), it does not fail the folder
+        # 2026-12-23: a truncated or corrupt file is skipped instead of failing the whole run; one file left in
+        # the folder is never fatal
+        if !isempty(unreadable)
+            for p in unreadable
+                errors[basename(p)] = first(sprint(showerror, ErrorException("The sound file cannot be read (ffprobe): check that " *
+                    "it is a complete recorder file (copy it again from the recorder), or move it out of the folder.")), 2000)
+            end
+            push!(warnings, "skipped $(length(unreadable)) unreadable recorder file(s): $(join(basename.(unreadable), ", ")) " *
+                "(file_errors in calibration_used.json); the other files were analysed")
+            audlist = filter(p -> !(abspath(p) in Set(abspath.(unreadable))), audlist)
+            isempty(audlist) && error("No readable recorder file was found in $folder. What to do: check that it holds the recorder's sound files.")
+        end
         record["n_videos"] = length(vidlist); record["n_audio"] = length(audlist)
         rig = cal === nothing ? nothing : cal.rig
         if state !== nothing
@@ -1215,7 +1281,7 @@ function _run_multitdoa_2(folder, res_dir, methods, render, render_method, closu
         # per file, as many in parallel as the memory allows
         results = Vector{Any}(undef, length(audlist))
         errors = Dict{String,String}()
-        durations = Float64.(get_duration.(audwork))
+        durations = _mt2_file_duration_2.(audwork)
         margin = isnothing(memory_margin_gb) ? default_memory_margin_bytes() : round(Int, memory_margin_gb * 2^30)
         blocks = [_mt2_chunk_for(audwork[i], durations[i], chunk_s, margin) for i in eachindex(audlist)]
         record["block_s"] = blocks; record["block_overlap_s"] = any(!isnothing, blocks) ? chunk_overlap_s : nothing
@@ -1418,4 +1484,50 @@ function _mt2_write(res_dir2, results, audlist, before, methods, detection_types
     not_filmed > 0 && @warn "$not_filmed rows of detection_pixels.csv are from times the camera was not filming (the recorder ran longer); " *
         "they carry the nearest frame number, no pixel in the drawable CSVs, and in_video=false in the status files"
     return summary, rows_by_method
+end
+
+
+REPO = dirname(@__DIR__)
+# DATA = "/media/spin/anas2/data/calf/upload/TT-shape/7males/03. 16_12_2026/Acoustics"                          # A/, B/, Old/
+# RES  = "/media/spin/anas2/data/calf/upload/results/new_20261223"     # never inside DATA
+
+"""Print which profile a finished folder used (from its calibration_used.json)."""
+function report(device, result)
+    used = _clicker_call(:read_json, joinpath(result.res_dir2, "calibration_used.json"))
+    println("\n>>> $device: profile $(basename(used["calibration_path"])) (setting $(used["setting_id"]), ",
+            "$(used["fit_status"]), valid $(used["valid_from"]) to $(something(used["valid_until"], "open"))); ",
+            "run $(used["status"]); results in $(result.res_dir2)")
+    haskey(used, "file_errors") && println(">>> $device: files with errors: ", join(keys(used["file_errors"]), ", "))
+end
+
+function run_all(data_fol, res_dir)
+# Optional (off by default): click_features=true writes the click feature table, click_trains=true also the click
+# trains (Audacity + Raven labels of every click and every train in <results>/<folder>/clicktrains/), e.g.
+#   run_contiguous_folders_multitdoa_2(joinpath(DATA, "A"); res_dir=RES, click_trains=true)
+
+    # ---- Rig A: GoPro A + D3 array. Recognised by the camera serial; profile by its stabilisation setting and date.
+    if isdir(joinpath(data_fol, "New_device/A"))
+        @info "SpyA detected: running it..."
+        set_rig_calibration!(:A)
+        result_A = run_contiguous_folders_multitdoa_2(joinpath(data_fol, "New_device/A"); res_dir=res_dir)
+        report("A", result_A)
+        clear_rig_calibration!()
+    end
+
+    # ---- Rig B: GoPro B + D3 array, the same way.
+    if isdir(joinpath(data_fol, "New_device/B"))
+        @info "SpyB detected: running it..."
+        set_rig_calibration!(:B)
+        result_B = run_contiguous_folders_multitdoa_2(joinpath(data_fol, "New_device/B"); res_dir=res_dir)
+        report("B", result_B)
+        clear_rig_calibration!()
+    end
+
+    # ---- Old device: IP camera + NI recorder. Its camera has no serial, so name its rig file. Each recording pair is
+    # synced on its own (sync bursts on channel 4) and the profile adds the camera's 0.207 s picture lag.
+    set_rig_calibration!(joinpath(REPO, "rigs", "calf_hk_old.json"))
+    result_Old = run_contiguous_folders_multitdoa_2(joinpath(data_fol, "Old_device"); res_dir=res_dir)
+    report("Old", result_Old)
+    clear_rig_calibration!()
+
 end
